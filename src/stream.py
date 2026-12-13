@@ -347,7 +347,8 @@ async def get_yy_stream_url(json_data: dict) -> dict:
 
 
 @trace_error_decorator
-async def get_bilibili_stream_url(json_data: dict, video_quality: str, proxy_addr: str, cookies: str) -> dict:
+async def get_bilibili_stream_url(json_data: dict, video_quality: str, proxy_addr: str, cookies: str,
+                                  protocol: str = '自动') -> dict:
     anchor_name = json_data["anchor_name"]
     if not json_data["live_status"]:
         return {
@@ -367,15 +368,32 @@ async def get_bilibili_stream_url(json_data: dict, video_quality: str, proxy_add
     }
 
     select_quality = video_quality_options[video_quality]
-    play_url = await get_bilibili_stream_data(
-        room_url, qn=select_quality, platform='web', proxy_addr=proxy_addr, cookies=cookies)
-    return {
+    play_info = await get_bilibili_stream_data(
+        room_url, qn=select_quality, platform='web', proxy_addr=proxy_addr, cookies=cookies,
+        protocol=protocol, return_all=True)
+    if not play_info:
+        return {
+            'anchor_name': json_data['anchor_name'],
+            'is_live': True,
+            'title': json_data['title'],
+            'quality': video_quality,
+            'record_url': None,
+        }
+    if isinstance(play_info, str):
+        play_info = {'record_url': play_info}
+    result = {
         'anchor_name': json_data['anchor_name'],
         'is_live': True,
         'title': json_data['title'],
         'quality': video_quality,
-        'record_url': play_url
+        'record_url': play_info.get('record_url'),
     }
+    # 同时带上 flv / hls 两套地址：main.py 按配置选一种，另一种用于快速降级
+    if play_info.get('flv_url'):
+        result['flv_url'] = play_info['flv_url']
+    if play_info.get('hls_url'):
+        result['m3u8_url'] = play_info['hls_url']
+    return result
 
 
 @trace_error_decorator

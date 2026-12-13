@@ -117,6 +117,19 @@ FIELDS = {
             label={'zh': '视频保存格式', 'en': 'Output format'},
             help={'zh': '推荐 ts：异常中断时不易损坏文件', 'en': 'ts is recommended: survives interruption'},
         ),
+        '直播流传输方式': dict(
+            type='select', options=['自动', '优先FLV', '优先HLS'], default='优先FLV',
+            label={'zh': '直播流传输方式', 'en': 'Stream protocol'},
+            help={
+                'zh': '优先FLV：连续流，网络抖动时只会短暂缓冲，不会整段丢失（推荐，尤其 B 站）；'
+                      '优先HLS：按 3 秒分片，抖动时可能整段跳过、播放时卡一下再跳；'
+                      '自动：抖音/TikTok 用 FLV，其他平台按各平台原有优选逻辑。',
+                'en': 'Prefer FLV: continuous stream, a network hiccup only buffers briefly instead of '
+                      'dropping whole chunks (recommended, especially Bilibili). Prefer HLS: 3-second '
+                      'segments may be skipped entirely on a hiccup. Auto: FLV for Douyin/TikTok, '
+                      'platform defaults for the rest.',
+            },
+        ),
         '原画|超清|高清|标清|流畅': dict(
             type='select', options=QUALITY_OPTIONS, default='原画',
             label={'zh': '录制画质', 'en': 'Recording quality'},

@@ -113,6 +113,11 @@ def _stdout_broken(exc: BaseException) -> bool:
 
 start_display_time = datetime.datetime.now()
 global_proxy = False
+# 直播流传输方式：自动 / 优先FLV / 优先HLS。每轮循环会从 config.ini 重新读取。
+stream_protocol = '优先FLV'
+# 直播间地址 -> 备用源地址。FLV 节点偶发「传几秒就断」，重试时直接换 HLS 源，
+# 免得在同一个坏节点上把 3 次重试耗光。
+fallback_source_urls = {}
 recording_time_list = {}
 script_path = os.path.split(os.path.realpath(sys.argv[0]))[0]
 config_file = f'{script_path}/config/config.ini'
@@ -625,10 +630,21 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     所以是 CDN 的瞬时抖动，第二次尝试基本都能成功。
     """
     result = False
+    command = list(ffmpeg_command)
+    fallback_url = fallback_source_urls.get(record_url)
     for attempt in range(OPEN_RETRIES + 1):
+        if attempt >= 1 and fallback_url:
+            try:
+                idx = command.index('-i')
+                if '.flv' in command[idx + 1]:
+                    command[idx + 1] = fallback_url
+                    logger.warning(f"[{record_name}] FLV 节点异常（打开即断），本次改用 HLS 源继续录制")
+            except (ValueError, IndexError):
+                pass
+            fallback_url = None  # 只降级一次
         started_at = time.time()
         result = _check_subprocess_once(
-            record_name, record_url, ffmpeg_command, save_type, script_command)
+            record_name, record_url, command, save_type, script_command)
         elapsed = time.time() - started_at
         # 只重试「很快就失败」的情况；正常结束、用户停止/暂停、地址到期换流都不重试
         first_open_failed = (
@@ -688,6 +704,28 @@ def is_flv_preferred_platform(link):
 
 
 def select_source_url(link, stream_info):
+    """按「直播流传输方式」挑选真正的录制地址。
+
+    - 优先FLV：只要平台提供 flv 源就用 flv（连续流，网络抖动只会缓冲/重连，
+      不会像 HLS 那样整片过期被跳过）；
+    - 优先HLS：有 m3u8 就优先 m3u8；
+    - 自动：抖音/TikTok 用 flv，其余平台沿用各自的默认优选。
+    """
+    protocol = (stream_protocol or '').strip()
+    flv_url = stream_info.get('flv_url')
+    record_url = stream_info.get('record_url')
+    m3u8_url = stream_info.get('m3u8_url')
+
+    if protocol == '优先HLS':
+        return m3u8_url or record_url
+
+    if protocol == '优先FLV' and flv_url:
+        codec = utils.get_query_params(flv_url, "codec")
+        if codec and codec[0] == 'h265':
+            logger.warning("FLV is not supported for h265 codec, use HLS source instead")
+            return record_url
+        return flv_url
+
     if is_flv_preferred_platform(link):
         codec = utils.get_query_params(stream_info.get('flv_url'), "codec")
         if codec and codec[0] == 'h265':
@@ -695,7 +733,7 @@ def select_source_url(link, stream_info):
         else:
             return stream_info.get('flv_url')
 
-    return stream_info.get('record_url')
+    return record_url
 
 
 def start_record(url_data: tuple, count_variable: int = -1) -> None:
@@ -810,7 +848,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             json_data = asyncio.run(spider.get_bilibili_room_info(
                                 url=record_url, proxy_addr=proxy_address, cookies=bili_cookie))
                             port_info = asyncio.run(stream.get_bilibili_stream_url(
-                                json_data, video_quality=record_quality, cookies=bili_cookie, proxy_addr=proxy_address))
+                                json_data, video_quality=record_quality, cookies=bili_cookie,
+                                proxy_addr=proxy_address, protocol=stream_protocol))
 
                     elif record_url.find("http://xhslink.com/") > -1 or \
                             record_url.find("https://www.xiaohongshu.com/") > -1:
@@ -1272,6 +1311,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 continue
 
                             real_url = select_source_url(record_url, port_info)
+                            # 用 flv 源时记下 hls 备用地址：flv 节点「传几秒就断」且
+                            # 重试同一地址无效，第 2 次尝试会直接换成 hls。
+                            fallback_source_urls[record_url] = (
+                                port_info.get('m3u8_url')
+                                if real_url and '.flv' in real_url and stream_protocol == '优先FLV'
+                                else None
+                            )
                             full_path = f'{default_path}/{platform}'
                             if real_url:
                                 now = datetime.datetime.today().strftime("%Y-%m-%d_%H-%M-%S")
@@ -1985,6 +2031,9 @@ while True:
     filename_by_title = options.get(read_config_value(config, '录制设置', '保存文件名是否包含标题', "否"), False)
     clean_emoji = options.get(read_config_value(config, '录制设置', '是否去除名称中的表情符号', "是"), True)
     video_save_type = read_config_value(config, '录制设置', '视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频', "ts")
+    stream_protocol = read_config_value(config, '录制设置', '直播流传输方式', "优先FLV")
+    if not isinstance(stream_protocol, str) or stream_protocol not in ('自动', '优先FLV', '优先HLS'):
+        stream_protocol = '优先FLV'
     video_record_quality = read_config_value(config, '录制设置', '原画|超清|高清|标清|流畅', "原画")
     use_proxy = options.get(read_config_value(config, '录制设置', '是否使用代理ip(是/否)', "是"), False)
     proxy_addr_bak = read_config_value(config, '录制设置', '代理地址', "")

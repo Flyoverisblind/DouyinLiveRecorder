@@ -719,7 +719,8 @@ async def _bilibili_login_state(headers: dict, proxy_addr: OptionalStr) -> Optio
 
 @trace_error_decorator
 async def get_bilibili_stream_data(url: str, qn: str = '10000', platform: str = 'web', proxy_addr: OptionalStr = None,
-                             cookies: OptionalStr = None) -> OptionalStr:
+                             cookies: OptionalStr = None, protocol: str = '自动',
+                             return_all: bool = False):
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
@@ -770,10 +771,16 @@ async def get_bilibili_stream_data(url: str, qn: str = '10000', platform: str = 
                     candidates.append({'proto': proto, 'fmt': fmt_name, 'codec': codec})
         if not candidates:
             raise LookupError('新接口没有返回 avc 流')
-        # 实测 B 站的 FLV（http_stream）CDN 节点经常传几秒就挂住，
-        # 而 HLS 稳定得多；同为 HLS 时优先 ts 分片（与录制容器一致）。
-        proto_rank = {'http_hls': 0, 'http_stream': 1}
-        fmt_rank = {'ts': 0, 'fmp4': 1, 'flv': 2}
+        # 传输方式由 config.ini 的「直播流传输方式」决定：
+        # - 优先FLV：取 http_stream（flv）。连续流，网络抖动时 ffmpeg 只会缓冲/重连，
+        #   不会像 HLS 那样整片（3 秒）过期被跳过；
+        # - 自动 / 优先HLS：取 http_hls，同为 HLS 时优先 ts 分片（与录制容器一致）。
+        if protocol == '优先FLV':
+            proto_rank = {'http_stream': 0, 'http_hls': 1}
+            fmt_rank = {'flv': 0, 'ts': 1, 'fmp4': 2}
+        else:
+            proto_rank = {'http_hls': 0, 'http_stream': 1}
+            fmt_rank = {'ts': 0, 'fmp4': 1, 'flv': 2}
 
         available = sorted({c['codec'].get('current_qn') for c in candidates
                             if c['codec'].get('current_qn')}, reverse=True)
@@ -801,9 +808,23 @@ async def get_bilibili_stream_data(url: str, qn: str = '10000', platform: str = 
             else:
                 hint = '无法确认登录态，请检查「B站cookie」是否有效'
             logger.warning(f"B站画质降级：请求 qn={requested}，实际只能给 qn={best_qn}。{hint}")
-        codec_data = chosen['codec']
-        url_info = (codec_data.get('url_info') or [{}])[0]
-        return f"{url_info.get('host', '')}{codec_data.get('base_url', '')}{url_info.get('extra', '')}"
+
+        def _resolved(candidate) -> str:
+            data_ = candidate['codec']
+            info_ = (data_.get('url_info') or [{}])[0]
+            return f"{info_.get('host', '')}{data_.get('base_url', '')}{info_.get('extra', '')}"
+
+        if return_all:
+            # 一次解析同时给出 flv / hls 两套地址：录制时按「直播流传输方式」选，
+            # flv 节点挂掉时 main.py 还能立刻降级到 hls，不用再请求一次接口。
+            flv_candidate = next((c for c in usable if c['proto'] == 'http_stream'), None)
+            hls_candidate = next((c for c in usable if c['proto'] == 'http_hls'), None)
+            return {
+                'record_url': _resolved(chosen),
+                'flv_url': _resolved(flv_candidate) if flv_candidate else None,
+                'hls_url': _resolved(hls_candidate) if hls_candidate else None,
+            }
+        return _resolved(chosen)
     except Exception as exc:  # noqa: BLE001 - 新接口失败就走旧接口兜底
         logger.warning(f"B站新接口取流失败（{type(exc).__name__}: {exc}），回退到旧接口")
 
@@ -823,10 +844,16 @@ async def get_bilibili_stream_data(url: str, qn: str = '10000', platform: str = 
         durl = data.get('durl') or []
         if not durl:
             return
+        legacy_url = None
         for i in durl:
             if 'd1--cn-gotcha' in i['url']:
-                return i['url']
-        return durl[-1]['url']
+                legacy_url = i['url']
+                break
+        legacy_url = legacy_url or durl[-1]['url']
+        if return_all:
+            # 旧接口只会给 flv（durl），没有 hls 备用
+            return {'record_url': legacy_url, 'flv_url': legacy_url, 'hls_url': None}
+        return legacy_url
 
 @trace_error_decorator
 async def get_xhs_stream_url(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
